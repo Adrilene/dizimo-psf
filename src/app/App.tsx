@@ -1,10 +1,10 @@
 import { DashboardLayout } from '../components/layout/DashboardLayout'
-import { WelcomePanel } from '../features/home/WelcomePanel'
+import { CommunityDashboard } from '../features/dashboard/CommunityDashboard'
 
 export default function App() {
   return (
     <DashboardLayout>
-      <WelcomePanel />
+      <CommunityDashboard />
     </DashboardLayout>
   )
 }

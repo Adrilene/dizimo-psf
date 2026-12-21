@@ -25,7 +25,6 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
         <div className="mt-auto hidden rounded-2xl bg-parish-highlight p-4 lg:block"><span className="text-xs font-semibold text-parish-dark">Estrutura inicial</span><p className="mb-0 mt-1 text-xs leading-relaxed text-parish-muted">Um espaço preparado para apoiar a organização da comunidade.</p></div>
       </aside>
       <main id="inicio" className="min-w-0 flex-1 px-5 py-7 sm:px-8 lg:px-12 lg:py-10">
-        <header className="mb-10 flex items-center justify-between gap-4"><div><p className="mb-1 text-xs font-medium text-parish-medium">PAINEL DA COMUNIDADE</p><h1 className="m-0 text-xl font-semibold tracking-tight sm:text-2xl">Visão geral</h1></div><div className="flex size-10 items-center justify-center rounded-full border border-parish-line bg-parish-sand text-sm font-semibold text-parish-dark" aria-label="Perfil">PS</div></header>
         {children}
       </main>
     </div>

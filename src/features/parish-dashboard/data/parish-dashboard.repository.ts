@@ -20,6 +20,28 @@ export interface ParishDashboardData {
 export interface ParishCommunityDetailData {
   community: ParishCommunity
   monthlyTitheCents: bigint | null
+  initialBalance: CommunityInitialBalance | null
+  correctionHistory: CommunityInitialBalanceCorrection[] | null
+}
+
+export interface CommunityInitialBalance {
+  id: string
+  principalCents: bigint
+  donationsCents: bigint
+  referenceDate: string
+  notes: string | null
+  registeredAt: string
+}
+
+export interface CommunityInitialBalanceCorrection {
+  id: string
+  previousPrincipalCents: bigint
+  newPrincipalCents: bigint
+  previousDonationsCents: bigint
+  newDonationsCents: bigint
+  reason: string
+  status: 'applied' | 'pending_after_closing'
+  createdAt: string
 }
 
 export async function loadParishDashboardData(
@@ -85,6 +107,21 @@ export async function loadParishCommunityDetail(
   if (error) throw error
   if (!data) return null
 
+  const [openingResult, correctionResult] = await Promise.all([
+    client.from('community_initial_balances')
+      .select('id,principal_balance::text,donation_balance::text,reference_date,notes,registered_at')
+      .eq('community_id', communityId)
+      .abortSignal(signal)
+      .maybeSingle(),
+    client.from('community_initial_balance_corrections')
+      .select('id,previous_principal_balance::text,new_principal_balance::text,previous_donation_balance::text,new_donation_balance::text,reason,status,created_at')
+      .eq('community_id', communityId)
+      .order('created_at', { ascending: false })
+      .abortSignal(signal),
+  ])
+
+  if (openingResult.error) throw openingResult.error
+
   const [year, month] = competence.split('-').map(Number)
   const nextMonth = new Date(Date.UTC(year, month, 1))
   const monthStart = `${competence}-01`
@@ -98,6 +135,34 @@ export async function loadParishCommunityDetail(
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
   }
 
+  const initialBalance = openingResult.data ? {
+    id: openingResult.data.id,
+    principalCents: textAmountToCents(openingResult.data.principal_balance),
+    donationsCents: textAmountToCents(openingResult.data.donation_balance),
+    referenceDate: openingResult.data.reference_date,
+    notes: openingResult.data.notes,
+    registeredAt: openingResult.data.registered_at,
+  } : null
+  const correctionHistory = correctionResult.error ? null : (correctionResult.data ?? []).map((row: {
+    id: string
+    previous_principal_balance: string
+    new_principal_balance: string
+    previous_donation_balance: string
+    new_donation_balance: string
+    reason: string
+    status: 'applied' | 'pending_after_closing'
+    created_at: string
+  }) => ({
+    id: row.id,
+    previousPrincipalCents: textAmountToCents(row.previous_principal_balance),
+    newPrincipalCents: textAmountToCents(row.new_principal_balance),
+    previousDonationsCents: textAmountToCents(row.previous_donation_balance),
+    newDonationsCents: textAmountToCents(row.new_donation_balance),
+    reason: row.reason,
+    status: row.status,
+    createdAt: row.created_at,
+  }))
+
   return {
     community: {
       id: data.id,
@@ -108,6 +173,8 @@ export async function loadParishCommunityDetail(
       active: data.active,
     },
     monthlyTitheCents,
+    initialBalance,
+    correctionHistory,
   }
 }
 
@@ -155,4 +222,55 @@ function amountToCents(amount: number) {
     throw new Error('O banco retornou um valor de dízimo inválido.')
   }
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
+}
+
+function textAmountToCents(amount: string) {
+  const [whole, fraction = ''] = amount.split('.')
+  if (!/^\d+$/.test(whole) || !/^\d{0,2}$/.test(fraction)) {
+    throw new Error('O banco retornou um valor monetário inválido.')
+  }
+  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
+}
+
+export function decimalFromCents(cents: bigint) {
+  if (cents < 0n) throw new Error('Valor negativo não permitido.')
+  return `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
+}
+
+export async function registerCommunityInitialBalance(input: {
+  communityId: string
+  principalCents: bigint
+  donationsCents: bigint
+  referenceDate: string
+  notes: string
+}) {
+  const client = getSupabaseClient()
+  if (!client) throw new Error('A conexão com o Supabase não está configurada.')
+  const { data, error } = await client.rpc('register_community_initial_balance', {
+    p_community_id: input.communityId,
+    p_principal_balance: decimalFromCents(input.principalCents),
+    p_donation_balance: decimalFromCents(input.donationsCents),
+    p_reference_date: input.referenceDate,
+    p_notes: input.notes.trim() || null,
+  })
+  if (error) throw error
+  return data
+}
+
+export async function correctCommunityInitialBalance(input: {
+  communityId: string
+  principalCents: bigint
+  donationsCents: bigint
+  reason: string
+}) {
+  const client = getSupabaseClient()
+  if (!client) throw new Error('A conexão com o Supabase não está configurada.')
+  const { data, error } = await client.rpc('correct_community_initial_balance', {
+    p_community_id: input.communityId,
+    p_principal_balance: decimalFromCents(input.principalCents),
+    p_donation_balance: decimalFromCents(input.donationsCents),
+    p_reason: input.reason.trim(),
+  })
+  if (error) throw error
+  return data
 }

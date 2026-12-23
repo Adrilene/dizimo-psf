@@ -10,6 +10,10 @@ dist-ssr/
 .env.*
 !.env.example
 
+# Estado local gerado pela Supabase CLI (inclui variáveis e chaves locais)
+supabase/.temp/
+supabase/.branches/
+
 # Logs
 *.log
 npm-debug.log*

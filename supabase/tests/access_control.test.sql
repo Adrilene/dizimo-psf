@@ -19,12 +19,17 @@ insert into public.profiles (id,full_name,username,role,community_id,active) val
  ('00000000-0000-0000-0000-000000000014','Read','q14','consulta','11000000-0000-0000-0000-000000000001',true),
  ('00000000-0000-0000-0000-000000000015','Off','x15','coordenador','11000000-0000-0000-0000-000000000001',false),
  ('00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',true);
+insert into public.community_initial_balances (community_id,principal_balance,donation_balance,reference_date,registered_by)
+values ('11000000-0000-0000-0000-000000000003',0,0,current_date,'00000000-0000-0000-0000-000000000011');
 insert into public.dizimistas (id,community_id,full_name) values
  ('21000000-0000-0000-0000-000000000001','11000000-0000-0000-0000-000000000001','A'),
  ('21000000-0000-0000-0000-000000000002','11000000-0000-0000-0000-000000000002','B'),
  ('21000000-0000-0000-0000-000000000003','11000000-0000-0000-0000-000000000003','C');
+set local role authenticated;
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000011","role":"authenticated"}',true);
 insert into public.tithe_contributions (community_id,dizimista_id,contribution_date,amount,payment_method,created_by)
 values ('11000000-0000-0000-0000-000000000003','21000000-0000-0000-0000-000000000003',current_date,1,'cash','00000000-0000-0000-0000-000000000011');
+reset role;
 update public.communities set active=false where id='11000000-0000-0000-0000-000000000003';
 create temporary table captured_profile_operations (result jsonb not null);
 grant select, insert on captured_profile_operations to authenticated, service_role;

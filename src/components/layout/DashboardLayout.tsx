@@ -30,7 +30,13 @@ export function DashboardLayout({
   onSignOut: () => Promise<void>
   variant?: 'community' | 'parish'
 }) {
-  const navItems = variant === 'parish' ? parishNavItems : communityNavItems
+  const canOpenOwnCommunity = profile.communityId !== null
+    && (profile.role === 'coordenador' || profile.role === 'tesoureiro')
+  const navItems = variant === 'parish'
+    ? parishNavItems
+    : communityNavItems.map((item) => item.label === 'Comunidade' && canOpenOwnCommunity
+      ? { ...item, href: `#comunidade/${encodeURIComponent(profile.communityId as string)}` }
+      : item)
   return (
     <div className="min-h-screen bg-parish-cream text-parish-ink lg:flex">
       <aside className="flex w-full flex-col border-b border-parish-line bg-parish-cream px-5 py-4 lg:min-h-screen lg:w-64 lg:border-b-0 lg:border-r lg:px-6 lg:py-8">

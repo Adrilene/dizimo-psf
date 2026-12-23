@@ -50,6 +50,16 @@ function AuthenticatedApp() {
     )
   }
 
+  const communityId = getCommunityRoute(hash)
+  if ((profile.role === 'coordenador' || profile.role === 'tesoureiro')
+    && communityId !== null && communityId === profile.communityId) {
+    return (
+      <DashboardLayout profile={profile} onSignOut={signOut}>
+        <ParishCommunityDetail communityId={communityId} />
+      </DashboardLayout>
+    )
+  }
+
   return (
     <DashboardLayout profile={profile} onSignOut={signOut}>
       <CommunityDashboard communityName={profile.communityName ?? 'Administração paroquial'} />

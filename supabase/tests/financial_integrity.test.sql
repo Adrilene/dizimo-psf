@@ -13,6 +13,8 @@ insert into public.profiles (id,full_name,username,role,community_id,active) val
  ('00000000-0000-0000-0000-000000000001','Admin','admin-test','admin_paroquial',null,true),
  ('00000000-0000-0000-0000-000000000002','Coord','coord-test','coordenador','10000000-0000-0000-0000-000000000001',true),
  ('00000000-0000-0000-0000-000000000003','Inactive','inactive-test','tesoureiro','10000000-0000-0000-0000-000000000001',false);
+insert into public.community_initial_balances (community_id,principal_balance,donation_balance,reference_date,registered_by)
+values ('10000000-0000-0000-0000-000000000001',0,0,current_date,'00000000-0000-0000-0000-000000000001');
 insert into public.dizimistas (id,community_id,full_name) values
  ('20000000-0000-0000-0000-000000000001','10000000-0000-0000-0000-000000000001','Pessoa A');
 

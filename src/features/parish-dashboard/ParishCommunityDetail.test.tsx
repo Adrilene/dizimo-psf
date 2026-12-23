@@ -1,18 +1,21 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ParishAdminRoute } from './ParishAdminRoute'
 import { ParishCommunityDetail } from './ParishCommunityDetail'
 import type { ParishCommunityDetailData } from './data/parish-dashboard.repository'
 import { useAuth } from '../auth/AuthProvider'
 
 vi.mock('../auth/AuthProvider', () => ({ useAuth: vi.fn() }))
+beforeEach(() => vi.mocked(useAuth).mockReturnValue({ profile: null } as ReturnType<typeof useAuth>))
 afterEach(cleanup)
 
 const communityId = '98765432-1234-4234-8234-123456789abc'
 const sample: ParishCommunityDetailData = {
   community: { id: communityId, name: 'Comunidade Teste São Francisco', patronSaint: 'São Francisco de Assis', address: 'Rua da Igreja', phone: null, active: true },
   monthlyTitheCents: 24000n,
+  initialBalance: null,
+  correctionHistory: [],
 }
 
 describe('detalhamento paroquial da comunidade', () => {
@@ -51,6 +54,19 @@ describe('detalhamento paroquial da comunidade', () => {
     render(<ParishAdminRoute><ParishCommunityDetail communityId={communityId} loadData={vi.fn().mockResolvedValue(sample)} /></ParishAdminRoute>)
     expect(screen.getByRole('alert').textContent).toContain('Acesso não autorizado')
     expect(screen.queryByRole('heading', { name: sample.community.name })).toBeNull()
+  })
+
+  it('oferece cadastro para coordenador e não oferece cadastro ao tesoureiro', async () => {
+    const user = userEvent.setup()
+    vi.mocked(useAuth).mockReturnValue({ profile: { role: 'coordenador', communityId } } as ReturnType<typeof useAuth>)
+    const { rerender } = render(<ParishCommunityDetail communityId={communityId} loadData={vi.fn().mockResolvedValue(sample)} />)
+    await user.click(await screen.findByRole('button', { name: 'Cadastrar saldo inicial' }))
+    expect(screen.getByLabelText('Data de referência')).toBeTruthy()
+    expect(screen.getByLabelText('Saldo inicial principal')).toBeTruthy()
+
+    vi.mocked(useAuth).mockReturnValue({ profile: { role: 'tesoureiro', communityId } } as ReturnType<typeof useAuth>)
+    rerender(<ParishCommunityDetail communityId={communityId} loadData={vi.fn().mockResolvedValue(sample)} />)
+    expect(screen.queryByRole('button', { name: 'Cadastrar saldo inicial' })).toBeNull()
   })
 
   it('usa layout adaptável e o retorno é um link para a visão paroquial', async () => {

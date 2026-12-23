@@ -89,9 +89,87 @@ export interface Database {
         Update: Partial<Database['public']['Tables']['tithe_contributions']['Insert']>
         Relationships: []
       }
+      community_initial_balances: {
+        Row: {
+          id: string
+          community_id: string
+          principal_balance: number
+          donation_balance: number
+          reference_date: string
+          notes: string | null
+          registered_by: string
+          registered_at: string
+        }
+        Insert: {
+          id?: string
+          community_id: string
+          principal_balance: number
+          donation_balance: number
+          reference_date: string
+          notes?: string | null
+          registered_by: string
+          registered_at?: string
+        }
+        Update: Partial<Database['public']['Tables']['community_initial_balances']['Insert']>
+        Relationships: []
+      }
+      community_initial_balance_corrections: {
+        Row: {
+          id: string
+          community_id: string
+          initial_balance_id: string
+          previous_principal_balance: number
+          new_principal_balance: number
+          previous_donation_balance: number
+          new_donation_balance: number
+          reason: string
+          status: 'applied' | 'pending_after_closing'
+          actor_id: string
+          created_at: string
+        }
+        Insert: {
+          id?: string
+          community_id: string
+          initial_balance_id: string
+          previous_principal_balance: number
+          new_principal_balance: number
+          previous_donation_balance: number
+          new_donation_balance: number
+          reason: string
+          status: 'applied' | 'pending_after_closing'
+          actor_id: string
+          created_at?: string
+        }
+        Update: Partial<Database['public']['Tables']['community_initial_balance_corrections']['Insert']>
+        Relationships: []
+      }
     }
     Views: Record<string, never>
-    Functions: Record<string, never>
+    Functions: {
+      community_has_financial_opening: {
+        Args: { p_community_id: string }
+        Returns: boolean
+      }
+      register_community_initial_balance: {
+        Args: {
+          p_community_id: string
+          p_principal_balance: string
+          p_donation_balance: string
+          p_reference_date: string
+          p_notes?: string | null
+        }
+        Returns: string
+      }
+      correct_community_initial_balance: {
+        Args: {
+          p_community_id: string
+          p_principal_balance: string
+          p_donation_balance: string
+          p_reason: string
+        }
+        Returns: { correction_id: string; status: string }
+      }
+    }
     Enums: {
       profile_role: ProfileRole
       contribution_payment_method: 'cash' | 'pix'

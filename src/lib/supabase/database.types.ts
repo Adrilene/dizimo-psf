@@ -57,11 +57,45 @@ export interface Database {
           },
         ]
       }
+      tithe_contributions: {
+        Row: {
+          id: string
+          community_id: string
+          dizimista_id: string
+          contribution_date: string
+          amount: number
+          payment_method: Database['public']['Enums']['contribution_payment_method']
+          status: Database['public']['Enums']['contribution_status']
+          created_by: string
+          created_at: string
+          cancelled_at: string | null
+          cancelled_by: string | null
+          cancellation_reason: string | null
+        }
+        Insert: {
+          id?: string
+          community_id: string
+          dizimista_id: string
+          contribution_date?: string
+          amount: number
+          payment_method: Database['public']['Enums']['contribution_payment_method']
+          status?: Database['public']['Enums']['contribution_status']
+          created_by: string
+          created_at?: string
+          cancelled_at?: string | null
+          cancelled_by?: string | null
+          cancellation_reason?: string | null
+        }
+        Update: Partial<Database['public']['Tables']['tithe_contributions']['Insert']>
+        Relationships: []
+      }
     }
     Views: Record<string, never>
     Functions: Record<string, never>
     Enums: {
       profile_role: ProfileRole
+      contribution_payment_method: 'cash' | 'pix'
+      contribution_status: 'valid' | 'cancelled'
     }
     CompositeTypes: Record<string, never>
   }

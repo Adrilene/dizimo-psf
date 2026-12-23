@@ -15,9 +15,10 @@ const quickActions = [
 
 const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' })
 
-export function CommunityDashboard() {
+export function CommunityDashboard({ communityName }: { communityName: string }) {
   const [competence, setCompetence] = useState<CompetenceId>('2026-12')
   const dashboard = getDashboardSnapshot(competence)
+  const displayedDashboard = { ...dashboard, communityName }
 
   return (
     <div className="mx-auto max-w-7xl">
@@ -25,7 +26,7 @@ export function CommunityDashboard() {
         <div className="min-w-0">
           <p className="mb-2 text-xs font-semibold uppercase tracking-[.14em] text-parish-medium">PAINEL DA COMUNIDADE</p>
           <h1 className="m-0 text-2xl font-semibold tracking-tight text-parish-ink sm:text-3xl">Visão geral</h1>
-          <p className="mb-0 mt-2 text-sm text-parish-muted">{dashboard.communityName}</p>
+          <p className="mb-0 mt-2 text-sm text-parish-muted">{displayedDashboard.communityName}</p>
         </div>
         <div className="w-full md:w-60">
           <label htmlFor="competence" className="mb-2 block text-xs font-semibold text-parish-ink">Competência mensal</label>
@@ -77,7 +78,7 @@ export function CommunityDashboard() {
         <p id="quick-actions-note" className="mb-0 mt-1 text-sm leading-6 text-parish-muted">As telas de registro ainda estão em desenvolvimento. Nenhum lançamento será gravado por estes atalhos.</p>
       </section>
 
-      <footer className="mt-8 border-t border-parish-line py-5 text-xs text-parish-muted">Dízimo PSF <span aria-hidden="true">·</span> {dashboard.communityName}</footer>
+      <footer className="mt-8 border-t border-parish-line py-5 text-xs text-parish-muted">Dízimo PSF <span aria-hidden="true">·</span> {displayedDashboard.communityName}</footer>
     </div>
   )
 }

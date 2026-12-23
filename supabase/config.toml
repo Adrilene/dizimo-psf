@@ -1,0 +1,22 @@
+# Configuração apenas para o stack Supabase local. Não contém referência nem credencial remota.
+project_id = "dizimo-psf-local"
+
+[db]
+major_version = 17
+
+[db.seed]
+enabled = false
+
+[auth]
+# Bloqueia cadastro público no ambiente local. Replique a configuração no painel remoto.
+enable_signup = false
+
+[functions.manage-users]
+verify_jwt = true
+
+[functions.login-with-username]
+verify_jwt = false
+
+[functions.process-profile-auth]
+verify_jwt = false
+

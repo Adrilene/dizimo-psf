@@ -1,4 +1,12 @@
 import type { ReactNode } from 'react'
+import type { AuthProfile } from '../../features/auth/auth.types'
+
+const roleLabels = {
+  admin_paroquial: 'Administrador paroquial',
+  coordenador: 'Coordenador',
+  tesoureiro: 'Tesoureiro',
+  consulta: 'Consulta',
+} satisfies Record<AuthProfile['role'], string>
 
 const navItems = [
   { label: 'Visão geral', icon: '⌂', active: true },
@@ -6,7 +14,15 @@ const navItems = [
   { label: 'Relatórios', icon: '▤', active: false },
 ]
 
-export function DashboardLayout({ children }: { children: ReactNode }) {
+export function DashboardLayout({
+  children,
+  profile,
+  onSignOut,
+}: {
+  children: ReactNode
+  profile: AuthProfile
+  onSignOut: () => Promise<void>
+}) {
   return (
     <div className="min-h-screen bg-parish-cream text-parish-ink lg:flex">
       <aside className="flex w-full flex-col border-b border-parish-line bg-parish-cream px-5 py-4 lg:min-h-screen lg:w-64 lg:border-b-0 lg:border-r lg:px-6 lg:py-8">
@@ -25,6 +41,19 @@ export function DashboardLayout({ children }: { children: ReactNode }) {
         <div className="mt-auto hidden rounded-2xl bg-parish-highlight p-4 lg:block"><span className="text-xs font-semibold text-parish-dark">Estrutura inicial</span><p className="mb-0 mt-1 text-xs leading-relaxed text-parish-muted">Um espaço preparado para apoiar a organização da comunidade.</p></div>
       </aside>
       <main id="inicio" className="min-w-0 flex-1 px-5 py-7 sm:px-8 lg:px-12 lg:py-10">
+        <header className="mx-auto mb-7 flex max-w-7xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-parish-line bg-white px-4 py-3 sm:px-5">
+          <div className="min-w-0">
+            <p className="m-0 truncate text-sm font-semibold text-parish-ink">{profile.fullName}</p>
+            <p className="mb-0 mt-0.5 truncate text-xs text-parish-muted">{roleLabels[profile.role]} · {profile.communityName ?? 'Administração paroquial'}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => { void onSignOut() }}
+            className="min-h-10 rounded-xl border border-parish-line px-3 text-sm font-medium text-parish-dark transition-colors hover:bg-parish-highlight focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-parish-dark"
+          >
+            Sair
+          </button>
+        </header>
         {children}
       </main>
     </div>

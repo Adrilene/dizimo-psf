@@ -1,0 +1,1086 @@
+========================================================================================
+ARQUIVO: supabase/migrations/20261223000800_profile_auth_retry_reconciliation.sql
+========================================================================================
+-- Retry metadata and append-only records for each synchronization attempt.
+alter table public.profile_auth_sync_queue
+  add column next_attempt_at timestamptz not null default clock_timestamp(),
+  add column reconcile_after timestamptz not null default clock_timestamp(),
+  add column total_attempts bigint not null default 0 check (total_attempts >= 0),
+  add column manual_retries integer not null default 0 check (manual_retries between 0 and 3);
+
+-- Remove legacy entry points that did not accept or validate an active lease.
+drop function public.finish_profile_auth_sync_job(uuid, uuid, uuid, bigint, boolean, text, text);
+
+create table public.profile_auth_sync_attempts (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references public.profiles(id) on delete restrict,
+  event_id uuid not null references public.profile_access_revocation_events(id) on delete restrict,
+  attempt_no integer not null check (attempt_no > 0),
+  started_at timestamptz not null default clock_timestamp(),
+  completed_at timestamptz,
+  auth_action text not null check (auth_action in ('ban', 'unban', 'verify')),
+  auth_action_succeeded boolean,
+  auth_action_error text,
+  outcome text check (outcome in ('succeeded', 'failed', 'lease_expired', 'superseded', 'already_consistent')),
+  unique (event_id, attempt_no)
+);
+
+alter table public.profile_auth_sync_attempts enable row level security;
+revoke all on table public.profile_auth_sync_attempts from public, anon, authenticated;
+revoke delete, truncate, references, trigger on table public.profile_auth_sync_attempts from service_role;
+grant select, insert, update on table public.profile_auth_sync_attempts to service_role;
+
+create table public.profile_auth_sync_recovery_events (
+  id uuid primary key default gen_random_uuid(),
+  actor_id uuid not null references public.profiles(id) on delete restrict,
+  target_user_id uuid not null references public.profiles(id) on delete restrict,
+  event_id uuid not null references public.profile_access_revocation_events(id) on delete restrict,
+  desired_active boolean not null,
+  desired_version bigint not null,
+  attempts_before integer not null,
+  requested_at timestamptz not null default clock_timestamp()
+);
+alter table public.profile_auth_sync_recovery_events enable row level security;
+revoke all on table public.profile_auth_sync_recovery_events from public, anon, authenticated;
+revoke update, delete, truncate, references, trigger on table public.profile_auth_sync_recovery_events from service_role;
+grant select, insert on table public.profile_auth_sync_recovery_events to service_role;
+
+drop function public.manage_profile(text, uuid, text, text, public.profile_role, uuid, boolean);
+create function public.manage_profile(
+  p_operation text, p_user_id uuid, p_full_name text, p_username text,
+  p_role public.profile_role, p_community_id uuid, p_active boolean
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_actor_id uuid := (select auth.uid());
+  v_actor_role public.profile_role;
+  v_actor_community_id uuid;
+  v_actor_active boolean;
+  v_target_role public.profile_role;
+  v_target_community_id uuid;
+  v_target_active boolean;
+  v_target_version bigint;
+  v_outbox_desired_active boolean;
+  v_current_desired_active boolean;
+  v_version bigint;
+  v_event_id uuid;
+  v_event_operation text;
+begin
+  if v_actor_id is null then raise exception 'Autenticação obrigatória' using errcode = '42501'; end if;
+  select p.role, p.community_id, p.active into v_actor_role, v_actor_community_id, v_actor_active
+    from public.profiles p where p.id = v_actor_id for share;
+  if not coalesce(v_actor_active, false) or v_actor_role not in ('admin_paroquial', 'coordenador') then
+    raise exception 'Perfil sem permissão para gerenciar usuários' using errcode = '42501';
+  end if;
+  if p_operation not in ('create', 'update') or p_user_id is null then
+    raise exception 'Operação ou usuário inválido' using errcode = '22023';
+  end if;
+  if p_user_id = v_actor_id then raise exception 'Não é permitido alterar o próprio perfil por este fluxo' using errcode = '42501'; end if;
+  if p_role is null or p_active is null or p_full_name is null or length(btrim(p_full_name)) = 0
+    or p_username is null or length(btrim(p_username)) = 0 then
+    raise exception 'Nome, username, papel e estado são obrigatórios' using errcode = '22023';
+  end if;
+  if p_role = 'admin_paroquial' then
+    if v_actor_role <> 'admin_paroquial' or p_community_id is not null then
+      raise exception 'Somente administrador paroquial pode atribuir esse papel' using errcode = '42501';
+    end if;
+  elsif p_community_id is null then
+    raise exception 'Usuários operacionais precisam de comunidade' using errcode = '23514';
+  elsif not exists (select 1 from public.communities c where c.id = p_community_id) then
+    raise exception 'Comunidade não encontrada' using errcode = '23503';
+  end if;
+  if v_actor_role = 'coordenador' and p_community_id is distinct from v_actor_community_id then
+    raise exception 'Coordenador só pode gerenciar usuários da própria comunidade' using errcode = '42501';
+  end if;
+
+  if p_operation = 'create' then
+    if exists (select 1 from public.profiles p where p.id = p_user_id) then
+      raise exception 'Usuário já possui perfil' using errcode = '23505';
+    end if;
+    insert into public.profiles (id, full_name, username, role, community_id, active)
+    values (p_user_id, btrim(p_full_name), btrim(p_username), p_role, p_community_id, p_active);
+    if p_active then
+      return jsonb_build_object('user_id', p_user_id, 'operation', 'creation');
+    end if;
+    v_version := 0;
+    v_event_operation := 'deactivation';
+  else
+    select p.role, p.community_id, p.active, p.management_version
+      into v_target_role, v_target_community_id, v_target_active, v_version
+      from public.profiles p where p.id = p_user_id for update;
+    if not found then raise exception 'Perfil não encontrado' using errcode = 'P0002'; end if;
+    if v_actor_role = 'coordenador'
+      and (v_target_role = 'admin_paroquial' or v_target_community_id is distinct from v_actor_community_id) then
+      raise exception 'Coordenador só pode gerenciar usuários da própria comunidade' using errcode = '42501';
+    end if;
+    select q.desired_active into v_outbox_desired_active
+      from public.profile_auth_sync_queue q where q.user_id = p_user_id for update;
+    v_current_desired_active := coalesce(v_outbox_desired_active, v_target_active);
+
+    update public.profiles
+       set full_name = btrim(p_full_name), username = btrim(p_username), role = p_role,
+           community_id = p_community_id,
+           active = case when p_active then (v_target_active and v_current_desired_active) else false end,
+           management_version = management_version + case when p_active is distinct from v_current_desired_active then 1 else 0 end
+     where id = p_user_id
+     returning management_version into v_version;
+
+    -- Only transitions between active and inactive require an Auth synchronization.
+    if p_active is not distinct from v_current_desired_active then
+      return jsonb_build_object(
+        'user_id', p_user_id,
+        'operation', case when p_active then 'profile_updated' else 'profile_updated_inactive' end,
+        'management_version', v_version,
+        'auth_sync_required', false
+      );
+    end if;
+    v_event_operation := case when p_active then 'reactivation' else 'deactivation' end;
+  end if;
+
+  insert into public.profile_access_revocation_events (
+    actor_id, target_user_id, auth_user_id, operation, management_version
+  ) values (v_actor_id, p_user_id, p_user_id, v_event_operation, v_version)
+  returning id into v_event_id;
+
+  update public.profile_access_revocation_events e
+     set operation_status = 'superseded',
+         operation_error = 'Substituída por uma transição posterior antes da conclusão.',
+         completed_at = clock_timestamp()
+   where e.id = (select q.event_id from public.profile_auth_sync_queue q where q.user_id = p_user_id)
+     and e.id <> v_event_id and e.operation_status = 'pending';
+
+  insert into public.profile_auth_sync_queue as q (
+    user_id, actor_id, event_id, desired_active, desired_version, state,
+    lease_token, lease_until, attempts, last_error, next_attempt_at, reconcile_after, updated_at
+  ) values (
+    p_user_id, v_actor_id, v_event_id, p_active, v_version, 'pending',
+    null, null, 0, null, clock_timestamp(), clock_timestamp(), clock_timestamp()
+  )
+  on conflict (user_id) do update
+    set actor_id = excluded.actor_id,
+        event_id = excluded.event_id,
+        desired_active = excluded.desired_active,
+        desired_version = excluded.desired_version,
+        state = case when q.lease_token is not null and q.lease_until > clock_timestamp() then 'processing' else 'pending' end,
+        lease_token = case when q.lease_token is not null and q.lease_until > clock_timestamp() then q.lease_token else null end,
+        lease_until = case when q.lease_token is not null and q.lease_until > clock_timestamp() then q.lease_until else null end,
+        attempts = 0,
+        manual_retries = 0,
+        last_error = null,
+        next_attempt_at = clock_timestamp(),
+        reconcile_after = clock_timestamp(),
+        updated_at = clock_timestamp();
+
+  return jsonb_build_object(
+    'user_id', p_user_id, 'audit_event_id', v_event_id,
+    'operation', v_event_operation, 'management_version', v_version, 'auth_sync_required', true
+  );
+end;
+$$;
+
+create or replace function public.claim_profile_auth_sync_job(p_user_id uuid)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_job public.profile_auth_sync_queue%rowtype;
+  v_profile_active boolean;
+begin
+  select q.* into v_job from public.profile_auth_sync_queue q
+   where q.user_id = p_user_id
+     and (
+       (q.state = 'pending' and q.next_attempt_at <= clock_timestamp())
+       or (q.state = 'processing' and q.lease_until <= clock_timestamp())
+       or (q.state = 'failed' and q.attempts < 5 and q.next_attempt_at <= clock_timestamp())
+       or (q.state = 'idle' and q.reconcile_after <= clock_timestamp())
+     )
+   for update skip locked;
+  if not found then
+    if exists (select 1 from public.profile_auth_sync_queue q where q.user_id = p_user_id and q.state = 'processing') then
+      return jsonb_build_object('status', 'busy');
+    end if;
+    return jsonb_build_object('status', 'idle');
+  end if;
+  select p.active into v_profile_active from public.profiles p where p.id = p_user_id;
+  if not found then return jsonb_build_object('status', 'missing_profile'); end if;
+  update public.profile_auth_sync_queue
+     set state = 'processing', lease_token = gen_random_uuid(),
+         lease_until = clock_timestamp() + interval '5 minutes',
+         attempts = attempts + 1, total_attempts = total_attempts + 1, updated_at = clock_timestamp()
+   where user_id = p_user_id returning * into v_job;
+  return jsonb_build_object(
+    'status', 'claimed', 'user_id', v_job.user_id, 'event_id', v_job.event_id,
+    'desired_active', v_job.desired_active, 'profile_active', v_profile_active,
+    'desired_version', v_job.desired_version, 'lease_token', v_job.lease_token,
+    'attempt_no', v_job.total_attempts
+  );
+end;
+$$;
+
+create or replace function public.complete_profile_reactivation(
+  p_user_id uuid, p_event_id uuid, p_lease_token uuid, p_management_version bigint
+)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare
+  v_job public.profile_auth_sync_queue%rowtype;
+  v_actor_role public.profile_role;
+  v_actor_community_id uuid;
+  v_actor_active boolean;
+  v_target_role public.profile_role;
+  v_target_community_id uuid;
+  v_target_version bigint;
+  v_target_active boolean;
+begin
+  select p.role, p.community_id, p.management_version, p.active
+    into v_target_role, v_target_community_id, v_target_version, v_target_active
+    from public.profiles p where p.id = p_user_id for update;
+  if not found then raise exception 'Perfil não encontrado' using errcode = 'P0002'; end if;
+  select q.* into v_job from public.profile_auth_sync_queue q where q.user_id = p_user_id for update;
+  if not found or v_job.state <> 'processing' or v_job.lease_token <> p_lease_token
+    or v_job.lease_until <= clock_timestamp() or v_job.event_id <> p_event_id
+    or not v_job.desired_active or v_job.desired_version <> p_management_version then
+    raise exception 'Lease de reativação inválido, expirado ou obsoleto' using errcode = '42501';
+  end if;
+  select p.role, p.community_id, p.active into v_actor_role, v_actor_community_id, v_actor_active
+    from public.profiles p join public.profile_access_revocation_events e on e.actor_id = p.id
+   where e.id = p_event_id and e.target_user_id = p_user_id and e.operation = 'reactivation'
+     and e.operation_status in ('pending', 'partial') and e.management_version = p_management_version
+   for share of p;
+  if not coalesce(v_actor_active, false) or v_actor_role not in ('admin_paroquial', 'coordenador') then
+    raise exception 'Ator original inativo ou sem permissão' using errcode = '42501';
+  end if;
+  if v_target_version <> p_management_version or v_target_active then
+    raise exception 'Versão do perfil foi superada ou já está ativa' using errcode = '40001';
+  end if;
+  if v_actor_role = 'coordenador'
+    and (v_target_role = 'admin_paroquial' or v_target_community_id is distinct from v_actor_community_id) then
+    raise exception 'Coordenador só pode reativar usuários da própria comunidade' using errcode = '42501';
+  end if;
+  update public.profiles set active = true where id = p_user_id;
+  return true;
+end;
+$$;
+
+create or replace function public.finish_profile_auth_sync_job(
+  p_user_id uuid, p_event_id uuid, p_lease_token uuid, p_management_version bigint,
+  p_auth_action_succeeded boolean, p_auth_action_error text,
+  p_profile_activation_error text, p_attempt_no integer, p_auth_action text
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_job public.profile_auth_sync_queue%rowtype;
+  v_profile_version bigint;
+  v_profile_active boolean;
+  v_event_operation text;
+  v_status text;
+  v_operation_error text;
+  v_attempt_error text;
+  v_success boolean;
+  v_completed_at timestamptz := clock_timestamp();
+begin
+  select p.management_version, p.active into v_profile_version, v_profile_active
+    from public.profiles p where p.id = p_user_id for update;
+  if not found then
+    update public.profile_auth_sync_attempts set completed_at = v_completed_at,
+      auth_action_succeeded = false, auth_action_error = 'Perfil ausente durante finalização do lease.',
+      outcome = 'lease_expired' where event_id = p_event_id and attempt_no = p_attempt_no;
+    return jsonb_build_object('status', 'lease_lost');
+  end if;
+  select q.* into v_job from public.profile_auth_sync_queue q where q.user_id = p_user_id for update;
+  if not found or v_job.state <> 'processing' or v_job.lease_token <> p_lease_token
+    or v_job.lease_until <= v_completed_at then
+    update public.profile_auth_sync_attempts set completed_at = v_completed_at,
+      auth_action_succeeded = false, auth_action_error = 'Lease expirado ou substituído antes da finalização.',
+      outcome = 'lease_expired' where event_id = p_event_id and attempt_no = p_attempt_no;
+    return jsonb_build_object('status', 'lease_lost');
+  end if;
+  if v_job.event_id <> p_event_id or v_job.desired_version <> p_management_version
+    or v_profile_version <> p_management_version then
+    update public.profile_access_revocation_events set operation_status = 'superseded',
+      operation_error = 'Operação superada por versão posterior; a outbox reconcilia o estado mais recente.',
+      session_revocation_status = case when operation = 'deactivation'
+        then 'unavailable_without_target_access_token' else 'not_applicable' end,
+      session_error = case when operation = 'deactivation'
+        then 'A API de logout global exige o JWT do usuário-alvo.' else null end,
+      completed_at = v_completed_at
+      where id = p_event_id and operation_status = 'pending';
+    update public.profile_auth_sync_attempts set completed_at = v_completed_at,
+      auth_action_succeeded = p_auth_action_succeeded, auth_action_error = p_auth_action_error,
+      outcome = 'superseded' where user_id = p_user_id and attempt_no = p_attempt_no;
+    update public.profile_auth_sync_queue set state = 'pending', lease_token = null, lease_until = null,
+      next_attempt_at = v_completed_at, updated_at = v_completed_at where user_id = p_user_id;
+    return jsonb_build_object('status', 'superseded');
+  end if;
+
+  v_success := p_auth_action_succeeded and p_profile_activation_error is null
+    and v_profile_active is not distinct from v_job.desired_active;
+  v_attempt_error := coalesce(
+    p_auth_action_error,
+    p_profile_activation_error,
+    case when v_profile_active is distinct from v_job.desired_active then 'Estado do perfil diverge do estado desejado.' end
+  );
+  if v_success then
+    update public.profile_auth_sync_attempts set completed_at = v_completed_at,
+      auth_action_succeeded = true, auth_action_error = null,
+      outcome = case when p_auth_action = 'verify' then 'already_consistent' else 'succeeded' end
+      where user_id = p_user_id and attempt_no = p_attempt_no;
+    update public.profile_auth_sync_queue set state = 'idle', synced_version = p_management_version,
+      lease_token = null, lease_until = null, attempts = 0, last_error = null,
+      next_attempt_at = v_completed_at, reconcile_after = v_completed_at + interval '1 minute',
+      updated_at = v_completed_at where user_id = p_user_id;
+    v_status := 'succeeded';
+    v_operation_error := null;
+  else
+    v_status := 'partial';
+    v_operation_error := coalesce(v_attempt_error, 'Sincronização Auth incompleta.');
+    update public.profile_auth_sync_attempts set completed_at = v_completed_at,
+      auth_action_succeeded = false, auth_action_error = v_operation_error,
+      outcome = 'failed' where user_id = p_user_id and attempt_no = p_attempt_no;
+    update public.profile_auth_sync_queue set
+      state = case when attempts < 5 then 'pending' else 'failed' end,
+      lease_token = null, lease_until = null, last_error = v_operation_error,
+      next_attempt_at = v_completed_at + make_interval(secs => least(480, (60 * power(2, greatest(attempts - 1, 0)))::integer)),
+      reconcile_after = v_completed_at + interval '1 minute', updated_at = v_completed_at
+      where user_id = p_user_id;
+  end if;
+
+  select e.operation into v_event_operation from public.profile_access_revocation_events e where e.id = p_event_id;
+  -- The first result is kept in the immutable operation event; retries are appended to the attempts table.
+  update public.profile_access_revocation_events set operation_status = v_status,
+    auth_action = p_auth_action, auth_action_succeeded = v_success,
+    auth_action_error = v_attempt_error,
+    auth_login_blocked = case when v_event_operation = 'deactivation' then v_success else null end,
+    auth_error = case when v_event_operation = 'deactivation' then v_attempt_error else null end,
+    session_revocation_status = case when v_event_operation = 'deactivation'
+      then 'unavailable_without_target_access_token' else 'not_applicable' end,
+    session_error = case when v_event_operation = 'deactivation'
+      then 'A API de logout global exige o JWT do usuário-alvo.' else null end,
+    operation_error = v_operation_error, completed_at = v_completed_at
+    where id = p_event_id and operation_status = 'pending';
+  return jsonb_build_object('status', v_status, 'profile_active', v_profile_active,
+    'auth_action_succeeded', v_success, 'error', v_operation_error);
+end;
+$$;
+
+create or replace function public.requeue_profile_auth_sync_job(p_user_id uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+  update public.profile_auth_sync_queue q set state = 'pending', lease_token = null, lease_until = null,
+    next_attempt_at = clock_timestamp(), updated_at = clock_timestamp()
+   where q.user_id = p_user_id and q.state = 'processing' and q.lease_until <= clock_timestamp();
+  return found;
+end;
+$$;
+
+create function public.admin_reprocess_profile_auth_sync(p_user_id uuid)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_actor_id uuid := (select auth.uid());
+  v_actor_role public.profile_role;
+  v_actor_active boolean;
+  v_profile_version bigint;
+  v_queue public.profile_auth_sync_queue%rowtype;
+  v_recovery_id uuid;
+begin
+  if v_actor_id is null then raise exception 'Autenticação obrigatória' using errcode = '42501'; end if;
+  select p.role, p.active into v_actor_role, v_actor_active
+    from public.profiles p where p.id = v_actor_id for share;
+  if not coalesce(v_actor_active, false) or v_actor_role <> 'admin_paroquial' then
+    raise exception 'Somente administrador paroquial ativo pode reprocessar a outbox' using errcode = '42501';
+  end if;
+
+  -- Keep the same profile-then-queue lock order used by manage_profile/finalizers.
+  select p.management_version into v_profile_version
+    from public.profiles p where p.id = p_user_id for update;
+  if not found then raise exception 'Perfil-alvo não encontrado' using errcode = 'P0002'; end if;
+  select q.* into v_queue from public.profile_auth_sync_queue q where q.user_id = p_user_id for update;
+  if not found or v_queue.state <> 'failed' then
+    raise exception 'Somente trabalhos failed podem ser reprocessados' using errcode = '22023';
+  end if;
+  if v_queue.lease_token is not null and v_queue.lease_until > clock_timestamp() then
+    raise exception 'O trabalho possui lease ativo' using errcode = '55P03';
+  end if;
+  if v_queue.manual_retries >= 3 then
+    raise exception 'Limite de reprocessamentos administrativos atingido' using errcode = '54000';
+  end if;
+  if v_queue.desired_version <> v_profile_version then
+    raise exception 'A versão desejada da outbox está desatualizada' using errcode = '40001';
+  end if;
+
+  insert into public.profile_auth_sync_recovery_events (
+    actor_id, target_user_id, event_id, desired_active, desired_version, attempts_before
+  ) values (
+    v_actor_id, p_user_id, v_queue.event_id, v_queue.desired_active,
+    v_queue.desired_version, v_queue.attempts
+  ) returning id into v_recovery_id;
+
+  update public.profile_auth_sync_queue
+     set state = 'pending', lease_token = null, lease_until = null,
+         attempts = 0, manual_retries = manual_retries + 1,
+         next_attempt_at = clock_timestamp(), last_error = null,
+         updated_at = clock_timestamp()
+   where user_id = p_user_id;
+  return jsonb_build_object(
+    'status', 'queued', 'recovery_event_id', v_recovery_id,
+    'user_id', p_user_id, 'event_id', v_queue.event_id,
+    'desired_active', v_queue.desired_active, 'desired_version', v_queue.desired_version,
+    'manual_retries', v_queue.manual_retries + 1
+  );
+end;
+$$;
+
+revoke all on function public.claim_profile_auth_sync_job(uuid) from public, anon, authenticated;
+grant execute on function public.claim_profile_auth_sync_job(uuid) to service_role;
+revoke all on function public.finish_profile_auth_sync_job(uuid, uuid, uuid, bigint, boolean, text, text, integer, text) from public, anon, authenticated;
+grant execute on function public.finish_profile_auth_sync_job(uuid, uuid, uuid, bigint, boolean, text, text, integer, text) to service_role;
+revoke all on function public.requeue_profile_auth_sync_job(uuid) from public, anon, authenticated;
+grant execute on function public.requeue_profile_auth_sync_job(uuid) to service_role;
+revoke all on function public.admin_reprocess_profile_auth_sync(uuid) from public, anon;
+grant execute on function public.admin_reprocess_profile_auth_sync(uuid) to authenticated;
+revoke all on function public.complete_profile_reactivation(uuid, uuid, uuid, bigint) from public, anon, authenticated;
+grant execute on function public.complete_profile_reactivation(uuid, uuid, uuid, bigint) to service_role;
+revoke all on function public.manage_profile(text, uuid, text, text, public.profile_role, uuid, boolean) from public, anon;
+grant execute on function public.manage_profile(text, uuid, text, text, public.profile_role, uuid, boolean) to authenticated;
+
+comment on table public.profile_auth_sync_attempts is
+  'Retained per-attempt Auth verification and synchronization results; rows cannot be deleted by application roles.';
+
+
+
+========================================================================================
+ARQUIVO: supabase/functions/manage-users/workflow.ts
+========================================================================================
+import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.121.0'
+
+export type AuthWorkflowResult = {
+  operationStatus: 'succeeded' | 'partial' | 'pending'
+  authAction: string | null
+  authActionSucceeded: boolean | null
+  authError: string | null
+  profileActivationError: string | null
+  latestProfileActive: boolean | null
+  sessionRevocationStatus: 'not_applicable' | 'unavailable_without_target_access_token' | null
+  sessionError: string | null
+  auditError: string | null
+}
+
+type AuthUpdater = (userId: string, active: boolean) => Promise<string | null>
+type AuthStateReader = (userId: string) => Promise<{ active: boolean | null; error: string | null }>
+
+/**
+ * Processes one lease. Auth has no conditional version update, so the lease protects
+ * database finalization, while periodic verification repairs an older delayed Auth write.
+ */
+export async function processProfileAuthQueue(
+  admin: SupabaseClient,
+  userId: string,
+  expectedEventId?: string,
+  authUpdater?: AuthUpdater,
+  authStateReader?: AuthStateReader,
+): Promise<AuthWorkflowResult> {
+  const maxDrainSteps = 16
+  for (let step = 0; step < maxDrainSteps; step += 1) {
+    const { data: claimed, error: claimError } = await admin.rpc('claim_profile_auth_sync_job', { p_user_id: userId })
+    if (claimError) return pendingResult(claimError.message)
+    const job = asRecord(claimed)
+    if (job.status === 'busy') return pendingResult('Outra execução possui o lease ativo para este usuário.')
+    if (job.status === 'idle') {
+      if (expectedEventId) return readAuditOutcome(admin, expectedEventId)
+      return pendingResult(null)
+    }
+    if (job.status !== 'claimed' || typeof job.event_id !== 'string'
+      || typeof job.lease_token !== 'string' || typeof job.desired_version !== 'number'
+      || typeof job.desired_active !== 'boolean' || typeof job.attempt_no !== 'number') {
+      return pendingResult('RPC retornou uma reivindicação de outbox inválida.')
+    }
+
+    const eventId = job.event_id
+    const leaseToken = job.lease_token
+    const version = job.desired_version
+    const attemptNo = job.attempt_no
+    const desiredActive = job.desired_active
+    const profileActive = job.profile_active === true
+
+    const before = await readAuthState(admin, userId, authStateReader)
+    const authAction = before.error === null && before.active !== desiredActive
+      ? desiredActive ? 'unban' : 'ban'
+      : 'verify'
+    const { error: attemptInsertError } = await admin.from('profile_auth_sync_attempts').insert({
+      user_id: userId,
+      event_id: eventId,
+      attempt_no: attemptNo,
+      auth_action: authAction,
+    })
+    if (attemptInsertError) return pendingResult(attemptInsertError.message)
+
+    let authError = before.error
+    let authActionSucceeded = false
+    if (before.error === null && before.active === desiredActive) {
+      authActionSucceeded = true
+    } else if (before.error === null) {
+      authError = await applyAuthState(admin, userId, desiredActive, authUpdater)
+      if (authError === null) {
+        const after = await readAuthState(admin, userId, authStateReader)
+        if (after.error) authError = after.error
+        else if (after.active !== desiredActive) authError = 'Auth não confirmou o estado solicitado após a atualização.'
+        else authActionSucceeded = true
+      }
+    }
+
+    let profileActivationError: string | null = null
+    if (desiredActive && authActionSucceeded && !profileActive) {
+      const { data, error } = await admin.rpc('complete_profile_reactivation', {
+        p_user_id: userId,
+        p_event_id: eventId,
+        p_lease_token: leaseToken,
+        p_management_version: version,
+      })
+      if (error) profileActivationError = error.message
+      else if (data !== true) profileActivationError = 'RPC não confirmou a ativação do perfil.'
+    }
+
+    const { data: finished, error: finishError } = await admin.rpc('finish_profile_auth_sync_job', {
+      p_user_id: userId,
+      p_event_id: eventId,
+      p_lease_token: leaseToken,
+      p_management_version: version,
+      p_auth_action_succeeded: authActionSucceeded,
+      p_auth_action_error: authError,
+      p_profile_activation_error: profileActivationError,
+      p_attempt_no: attemptNo,
+      p_auth_action: authAction,
+    })
+    if (finishError) return pendingResult(finishError.message)
+    const completion = asRecord(finished)
+    if (completion.status === 'superseded') continue
+    if (completion.status === 'lease_lost') {
+      await admin.rpc('requeue_profile_auth_sync_job', { p_user_id: userId })
+      continue
+    }
+    if (completion.status !== 'succeeded' && completion.status !== 'partial') {
+      return pendingResult('RPC não confirmou a conclusão do trabalho da outbox.')
+    }
+    if (expectedEventId) return readAuditOutcome(admin, expectedEventId)
+
+    return {
+      operationStatus: completion.status,
+      authAction,
+      authActionSucceeded,
+      authError,
+      profileActivationError,
+      latestProfileActive: typeof completion.profile_active === 'boolean' ? completion.profile_active : null,
+      sessionRevocationStatus: desiredActive ? 'not_applicable' : 'unavailable_without_target_access_token',
+      sessionError: desiredActive ? null : 'Revogação global indisponível sem o JWT de acesso do usuário-alvo.',
+      auditError: null,
+    }
+  }
+  return pendingResult('A fila excedeu o limite desta execução; o worker periódico retomará a reconciliação.')
+}
+
+export async function processPendingProfileAuthQueue(admin: SupabaseClient, batchSize = 20) {
+  const now = new Date().toISOString()
+  const { data: rows, error } = await admin.from('profile_auth_sync_queue')
+    .select('user_id')
+    .or(`and(state.eq.pending,next_attempt_at.lte.${now}),and(state.eq.processing,lease_until.lte.${now}),and(state.eq.failed,attempts.lt.5,next_attempt_at.lte.${now}),and(state.eq.idle,reconcile_after.lte.${now})`)
+    .order('updated_at').limit(batchSize)
+  if (error) return { error: error.message, processed: [] as Array<{ user_id: string; result: AuthWorkflowResult }> }
+
+  const processed: Array<{ user_id: string; result: AuthWorkflowResult }> = []
+  for (const row of rows ?? []) {
+    const userId = row.user_id as string
+    processed.push({ user_id: userId, result: await processProfileAuthQueue(admin, userId) })
+  }
+  return { error: null, processed }
+}
+
+async function readAuthState(admin: SupabaseClient, userId: string, reader?: AuthStateReader) {
+  if (reader) return reader(userId)
+  try {
+    const { data, error } = await admin.auth.admin.getUserById(userId)
+    if (error || !data.user) return { active: null, error: error?.message ?? 'Usuário não encontrado no Supabase Auth.' }
+    const banned = Boolean(data.user.banned_until && Date.parse(data.user.banned_until) > Date.now())
+    return { active: !banned, error: null }
+  } catch (error) {
+    return { active: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function readAuditOutcome(admin: SupabaseClient, eventId: string): Promise<AuthWorkflowResult> {
+  const { data, error } = await admin.from('profile_access_revocation_events')
+    .select('operation_status,management_version,auth_action,auth_action_succeeded,auth_action_error,session_revocation_status,session_error,target_user_id')
+    .eq('id', eventId).maybeSingle()
+  if (error || !data) return pendingResult(error?.message ?? 'Evento de auditoria não encontrado.')
+  if (data.operation_status === 'pending') return pendingResult(null)
+
+  let effectiveStatus = data.operation_status
+  let effectiveAuthAction = data.auth_action
+  let effectiveAuthSucceeded = data.auth_action_succeeded
+  let effectiveAuthError = data.auth_action_error
+  if (effectiveStatus === 'partial' && data.target_user_id) {
+    const { data: queue } = await admin.from('profile_auth_sync_queue')
+      .select('state,synced_version').eq('user_id', data.target_user_id).maybeSingle()
+    if (queue?.state === 'idle' && queue.synced_version >= data.management_version) {
+      effectiveStatus = 'succeeded'
+      const { data: latestAttempt } = await admin.from('profile_auth_sync_attempts')
+        .select('auth_action,auth_action_succeeded,auth_action_error')
+        .eq('event_id', eventId).order('attempt_no', { ascending: false }).limit(1).maybeSingle()
+      effectiveAuthAction = latestAttempt?.auth_action ?? effectiveAuthAction
+      effectiveAuthSucceeded = latestAttempt?.auth_action_succeeded ?? effectiveAuthSucceeded
+      effectiveAuthError = latestAttempt?.auth_action_error ?? effectiveAuthError
+    }
+  }
+
+  let latestProfileActive: boolean | null = null
+  if (data.target_user_id) {
+    const { data: profile } = await admin.from('profiles').select('active').eq('id', data.target_user_id).maybeSingle()
+    latestProfileActive = profile?.active ?? null
+  }
+  return {
+    operationStatus: effectiveStatus === 'succeeded' ? 'succeeded' : 'partial',
+    authAction: effectiveAuthAction,
+    authActionSucceeded: effectiveAuthSucceeded,
+    authError: effectiveAuthError,
+    profileActivationError: null,
+    latestProfileActive,
+    sessionRevocationStatus: data.session_revocation_status,
+    sessionError: data.session_error,
+    auditError: null,
+  }
+}
+
+export async function compensateInvitedUser(admin: SupabaseClient, actorId: string, authUserId: string, profileError: string) {
+  const deleteError = await deleteAuthUser(admin, authUserId)
+  const compensated = deleteError === null
+  try {
+    const { data, error } = await admin.from('profile_access_revocation_events').insert({
+      actor_id: actorId, target_user_id: null, auth_user_id: authUserId,
+      operation: 'creation_compensation', operation_status: compensated ? 'compensated' : 'partial',
+      auth_action: 'delete_invited_user', auth_action_succeeded: compensated,
+      auth_action_error: deleteError, operation_error: `Criação do perfil falhou: ${profileError}`,
+      session_revocation_status: 'not_applicable', session_error: null,
+      completed_at: new Date().toISOString(),
+    }).select('id').single()
+    return { compensated, authUserId, profileError, deleteError, auditEventId: data?.id ?? null, auditError: error?.message ?? null }
+  } catch (error) {
+    return {
+      compensated, authUserId, profileError, deleteError, auditEventId: null,
+      auditError: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+function pendingResult(auditError: string | null): AuthWorkflowResult {
+  return {
+    operationStatus: 'pending', authAction: null, authActionSucceeded: null, authError: null,
+    profileActivationError: null, latestProfileActive: null, sessionRevocationStatus: null,
+    sessionError: null, auditError,
+  }
+}
+
+async function applyAuthState(admin: SupabaseClient, userId: string, active: boolean, updater?: AuthUpdater): Promise<string | null> {
+  try {
+    return updater
+      ? await updater(userId, active)
+      : (await admin.auth.admin.updateUserById(userId, { ban_duration: active ? 'none' : '876000h' })).error?.message ?? null
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+async function deleteAuthUser(admin: SupabaseClient, userId: string): Promise<string | null> {
+  try {
+    return (await admin.auth.admin.deleteUser(userId)).error?.message ?? null
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
+}
+
+
+========================================================================================
+ARQUIVO: supabase/functions/manage-users/workflow_test.ts
+========================================================================================
+import { createClient } from 'npm:@supabase/supabase-js@2.121.0'
+import { compensateInvitedUser, processProfileAuthQueue } from './workflow.ts'
+
+Deno.test('outbox serializes opposite operations and only completes after real Auth synchronization', async () => {
+  const url = Deno.env.get('SUPABASE_URL')
+  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
+  if (!url || !serviceKey || !anonKey) throw new Error('Defina SUPABASE_URL, SUPABASE_ANON_KEY e SUPABASE_SERVICE_ROLE_KEY do Supabase local.')
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) {
+    throw new Error('Este teste executa mutações reais somente contra Supabase local.')
+  }
+
+  const admin = createClient(url, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } })
+  const suffix = `${Date.now()}-${crypto.randomUUID()}`
+  const actorPassword = `Test-${crypto.randomUUID()}-aA1!`
+  const createAuthUser = async (prefix: string, password = `Test-${crypto.randomUUID()}-aA1!`) => {
+    const { data, error } = await admin.auth.admin.createUser({
+      email: `${prefix}-${suffix}@test.invalid`, password, email_confirm: true,
+    })
+    if (error || !data.user) throw error ?? new Error(`Não criou usuário ${prefix}.`)
+    return data.user
+  }
+  const actor = await createAuthUser('actor', actorPassword)
+  const target = await createAuthUser('target')
+  const coordinatorPassword = `Test-${crypto.randomUUID()}-cC1!`
+  const coordinator = await createAuthUser('coordinator', coordinatorPassword)
+  const communityId = crypto.randomUUID()
+  const { error: communityError } = await admin.from('communities').insert({ id: communityId, name: `Workflow ${suffix}` })
+  if (communityError) throw communityError
+  const { error: profileError } = await admin.from('profiles').insert([
+    { id: actor.id, full_name: 'Workflow actor', username: `actor-${suffix}`, role: 'admin_paroquial', community_id: null, active: true },
+    { id: target.id, full_name: 'Workflow target', username: `target-${suffix}`, role: 'tesoureiro', community_id: communityId, active: true },
+    { id: coordinator.id, full_name: 'Workflow coordinator', username: `coord-${suffix}`, role: 'coordenador', community_id: communityId, active: true },
+  ])
+  if (profileError) throw profileError
+
+  const caller = createClient(url, anonKey, { auth: { autoRefreshToken: false, persistSession: false } })
+  const { data: session, error: signInError } = await caller.auth.signInWithPassword({
+    email: `actor-${suffix}@test.invalid`, password: actorPassword,
+  })
+  if (signInError || !session.session) throw signInError ?? new Error('Ator de teste não iniciou sessão.')
+  const coordinatorCaller = createClient(url, anonKey, { auth: { autoRefreshToken: false, persistSession: false } })
+  const { error: coordinatorSignInError } = await coordinatorCaller.auth.signInWithPassword({
+    email: `coordinator-${suffix}@test.invalid`, password: coordinatorPassword,
+  })
+  if (coordinatorSignInError) throw coordinatorSignInError
+
+  const update = async (active: boolean) => {
+    const { data, error } = await caller.rpc('manage_profile', {
+      p_operation: 'update', p_user_id: target.id, p_full_name: 'Workflow target',
+      p_username: `target-${suffix}`, p_role: 'tesoureiro', p_community_id: communityId, p_active: active,
+    })
+    if (error || !data?.audit_event_id) throw error ?? new Error('RPC não retornou ID exato da auditoria.')
+    return data as { audit_event_id: string; management_version: number }
+  }
+  const activeEdit = await caller.rpc('manage_profile', {
+    p_operation: 'update', p_user_id: target.id, p_full_name: 'Workflow target edited',
+    p_username: `target-${suffix}`, p_role: 'tesoureiro', p_community_id: communityId, p_active: true,
+  })
+  if (activeEdit.error || activeEdit.data?.auth_sync_required !== false || activeEdit.data?.audit_event_id) {
+    throw activeEdit.error ?? new Error('Edição cadastral de perfil ativo criou sincronização Auth desnecessária.')
+  }
+  const profileActive = async () => {
+    const { data, error } = await admin.from('profiles').select('active').eq('id', target.id).single()
+    if (error) throw error
+    return data.active as boolean
+  }
+  const authBanned = async () => {
+    const { data, error } = await admin.auth.admin.getUserById(target.id)
+    if (error || !data.user) throw error ?? new Error('Auth não retornou o usuário-alvo.')
+    return Boolean(data.user.banned_until && Date.parse(data.user.banned_until) > Date.now())
+  }
+  const assertConsistent = async (expected: boolean, label: string) => {
+    const actualProfile = await profileActive()
+    const actualBan = await authBanned()
+    if (actualProfile !== expected || actualBan === expected) {
+      throw new Error(`${label}: perfil=${actualProfile}, Auth banido=${actualBan}, esperado ativo=${expected}.`)
+    }
+  }
+
+  // Real Auth operations are performed by processProfileAuthQueue; only the failed call is injected.
+  const deactivation = await update(false)
+  const deactivated = await processProfileAuthQueue(admin, target.id, deactivation.audit_event_id)
+  if (deactivated.operationStatus !== 'succeeded' || !deactivated.authActionSucceeded
+    || deactivated.sessionRevocationStatus !== 'unavailable_without_target_access_token') {
+    throw new Error(`Desativação com banimento real não foi classificada corretamente: ${JSON.stringify(deactivated)}`)
+  }
+  await assertConsistent(false, 'desativação com logout global indisponível')
+  const inactiveEdit = await caller.rpc('manage_profile', {
+    p_operation: 'update', p_user_id: target.id, p_full_name: 'Workflow target inactive edit',
+    p_username: `target-${suffix}`, p_role: 'tesoureiro', p_community_id: communityId, p_active: false,
+  })
+  if (inactiveEdit.error || inactiveEdit.data?.auth_sync_required !== false || await profileActive()) {
+    throw inactiveEdit.error ?? new Error('Edição de usuário inativo criou sync ou desbloqueou o perfil.')
+  }
+
+  const activationRequest = await update(true)
+  const { error: directCompletionError } = await caller.rpc('complete_profile_reactivation', {
+    p_user_id: target.id, p_event_id: activationRequest.audit_event_id,
+    p_lease_token: crypto.randomUUID(), p_management_version: activationRequest.management_version,
+  })
+  if (!directCompletionError || directCompletionError.code !== '42501') {
+    throw new Error('Cliente autenticado conseguiu chamar diretamente a conclusão da reativação.')
+  }
+  if (await profileActive()) throw new Error('A solicitação direta liberou o perfil antes da sincronização Auth.')
+  const deactivateAfterPendingReactivation = await update(false)
+  const pendingReactivationResult = await admin.from('profile_access_revocation_events')
+    .select('operation_status').eq('id', activationRequest.audit_event_id).single()
+  if (pendingReactivationResult.data?.operation_status !== 'superseded') {
+    throw new Error('Reativação pendente não foi marcada como substituída pela desativação posterior.')
+  }
+  const deactivatedAfterPending = await processProfileAuthQueue(admin, target.id, deactivateAfterPendingReactivation.audit_event_id)
+  if (deactivatedAfterPending.operationStatus !== 'succeeded') {
+    throw new Error(`Desativação posterior à reativação pendente falhou: ${JSON.stringify(deactivatedAfterPending)}`)
+  }
+  await assertConsistent(false, 'reativação pendente seguida de desativação')
+
+  const actualActivationRequest = await update(true)
+  const reactivated = await processProfileAuthQueue(admin, target.id, actualActivationRequest.audit_event_id)
+  if (reactivated.operationStatus !== 'succeeded' || !reactivated.authActionSucceeded) {
+    throw new Error(`Reativação Auth real falhou: ${JSON.stringify(reactivated)}`)
+  }
+  await assertConsistent(true, 'reativação')
+
+  // Integration scenario: an old real Auth ban call is deliberately delayed past lease expiry.
+  let markOldCallStarted!: () => void
+  let releaseOldCall!: () => void
+  const oldCallStarted = new Promise<void>((resolve) => { markOldCallStarted = resolve })
+  const oldCallGate = new Promise<void>((resolve) => { releaseOldCall = resolve })
+  const staleDeactivation = await update(false)
+  const delayedOldWorker = processProfileAuthQueue(admin, target.id, staleDeactivation.audit_event_id, async (userId, active) => {
+    markOldCallStarted()
+    await oldCallGate
+    const result = await admin.auth.admin.updateUserById(userId, { ban_duration: active ? 'none' : '876000h' })
+    return result.error?.message ?? null
+  })
+  await oldCallStarted
+  const latestReactivation = await update(true)
+  await admin.from('profile_auth_sync_queue').update({ lease_until: new Date(Date.now() - 1000).toISOString() })
+    .eq('user_id', target.id)
+  const latestWorker = await processProfileAuthQueue(admin, target.id, latestReactivation.audit_event_id)
+  if (latestWorker.operationStatus !== 'succeeded') throw new Error('Operação posterior não concluiu após expiração do lease.')
+  releaseOldCall()
+  await delayedOldWorker
+  // The old external call can still finish after the newer one. Force the periodic verification due now.
+  await admin.from('profile_auth_sync_queue').update({ reconcile_after: new Date(Date.now() - 1000).toISOString() })
+    .eq('user_id', target.id)
+  const reconciliation = await processProfileAuthQueue(admin, target.id)
+  if (reconciliation.operationStatus !== 'succeeded') {
+    throw new Error(`Reconciliação posterior não corrigiu a chamada Auth atrasada: ${JSON.stringify(reconciliation)}`)
+  }
+  await assertConsistent(true, 'reconciliação após chamada Auth antiga atrasada')
+
+  // Reactivation followed by deactivation while the target is already active.
+  await update(true)
+  const finalDeactivation = await update(false)
+  const deactivateLast = await processProfileAuthQueue(admin, target.id, finalDeactivation.audit_event_id)
+  if (deactivateLast.operationStatus !== 'succeeded') throw new Error(`Desativação mais recente falhou: ${JSON.stringify(deactivateLast)}`)
+  await assertConsistent(false, 'reativação seguida de desativação')
+
+  // Deactivation followed by reactivation: only latest desired state should win.
+  await update(false)
+  const finalReactivation = await update(true)
+  const activateLast = await processProfileAuthQueue(admin, target.id, finalReactivation.audit_event_id)
+  if (activateLast.operationStatus !== 'succeeded') throw new Error(`Reativação mais recente falhou: ${JSON.stringify(activateLast)}`)
+  await assertConsistent(true, 'desativação seguida de reativação')
+
+  // Two distinct operations race. Database row locks serialize versions and the final queued state is authoritative.
+  const concurrent = await Promise.all([update(false), update(true)])
+  if (concurrent[0].audit_event_id === concurrent[1].audit_event_id) throw new Error('Operações concorrentes compartilharam ID de auditoria.')
+  const { data: targetProfile } = await admin.from('profiles').select('active,management_version').eq('id', target.id).single()
+  const { data: queue } = await admin.from('profile_auth_sync_queue').select('desired_active,desired_version,event_id').eq('user_id', target.id).single()
+  if (!targetProfile || !queue || queue.desired_version !== targetProfile.management_version) {
+    throw new Error('A versão desejada da outbox não corresponde à versão final do perfil.')
+  }
+  const concurrentResult = await processProfileAuthQueue(admin, target.id, queue.event_id)
+  if (concurrentResult.operationStatus !== 'succeeded') throw new Error(`Reconciliação concorrente falhou: ${JSON.stringify(concurrentResult)}`)
+  await assertConsistent(queue.desired_active, 'operações concorrentes de tipos diferentes')
+
+  // Explicit failure injection exercises error handling; it is never reported as Auth success.
+  const failureTarget = await createAuthUser('failure')
+  const { error: failureProfileError } = await admin.from('profiles').insert({
+    id: failureTarget.id, full_name: 'Failure target', username: `failure-${suffix}`,
+    role: 'tesoureiro', community_id: communityId, active: true,
+  })
+  if (failureProfileError) throw failureProfileError
+  const failureRequest = await caller.rpc('manage_profile', {
+    p_operation: 'update', p_user_id: failureTarget.id, p_full_name: 'Failure target',
+    p_username: `failure-${suffix}`, p_role: 'tesoureiro', p_community_id: communityId, p_active: false,
+  })
+  if (failureRequest.error || !failureRequest.data?.audit_event_id) throw failureRequest.error ?? new Error('Sem evento de falha.')
+  const injectedFailure = await processProfileAuthQueue(admin, failureTarget.id, failureRequest.data.audit_event_id, async () => 'falha Auth injetada')
+  if (injectedFailure.operationStatus !== 'partial' || injectedFailure.authActionSucceeded !== false) {
+    throw new Error(`Falha Auth não foi registrada como falha: ${JSON.stringify(injectedFailure)}`)
+  }
+  const { data: failedAudit } = await admin.from('profile_access_revocation_events')
+    .select('operation_status,auth_action_succeeded,auth_action_error').eq('id', failureRequest.data.audit_event_id).single()
+  if (failedAudit?.operation_status !== 'partial' || failedAudit.auth_action_succeeded !== false || !failedAudit.auth_action_error) {
+    throw new Error('Auditoria não preservou o erro real da chamada Auth.')
+  }
+  const { data: failedQueue } = await admin.from('profile_auth_sync_queue').select('state,attempts').eq('user_id', failureTarget.id).single()
+  if (failedQueue?.state !== 'pending' || failedQueue.attempts !== 1) {
+    throw new Error('Falha de sincronização não foi enfileirada para retry limitado.')
+  }
+  await admin.from('profile_auth_sync_queue').update({ next_attempt_at: new Date(Date.now() - 1000).toISOString() })
+    .eq('user_id', failureTarget.id)
+  const recovered = await processProfileAuthQueue(admin, failureTarget.id, failureRequest.data.audit_event_id)
+  if (recovered.operationStatus !== 'succeeded' || !recovered.authActionSucceeded) {
+    throw new Error(`Retry real do Auth local não recuperou a sincronização: ${JSON.stringify(recovered)}`)
+  }
+  const { data: recoveredQueue } = await admin.from('profile_auth_sync_queue')
+    .select('state,synced_version,total_attempts').eq('user_id', failureTarget.id).single()
+  const { data: recoveredAuth } = await admin.auth.admin.getUserById(failureTarget.id)
+  if (recoveredQueue?.state !== 'idle' || !recoveredAuth.user?.banned_until) {
+    throw new Error('Retry não deixou o perfil e o Auth sincronizados no estado inativo.')
+  }
+
+  // Admin-only, bounded recovery path. State is forced to the terminal failure shape for this integration scenario.
+  const { error: forceFailedError } = await admin.from('profile_auth_sync_queue').update({
+    state: 'failed', attempts: 5, lease_token: null, lease_until: null, last_error: 'falha terminal sintética do cenário',
+  }).eq('user_id', failureTarget.id)
+  if (forceFailedError) throw forceFailedError
+  const { error: coordinatorRecoveryError } = await coordinatorCaller.rpc('admin_reprocess_profile_auth_sync', {
+    p_user_id: failureTarget.id,
+  })
+  if (!coordinatorRecoveryError || coordinatorRecoveryError.code !== '42501') {
+    throw new Error('Coordenador conseguiu reprocessar uma fila failed.')
+  }
+  const { data: recoveryRequest, error: recoveryError } = await caller.rpc('admin_reprocess_profile_auth_sync', {
+    p_user_id: failureTarget.id,
+  })
+  if (recoveryError || recoveryRequest?.status !== 'queued') {
+    throw recoveryError ?? new Error(`Administrador paroquial não enfileirou a recuperação: ${JSON.stringify(recoveryRequest)}`)
+  }
+  const { data: recoveryAudit } = await admin.from('profile_auth_sync_recovery_events')
+    .select('actor_id,target_user_id,desired_active,attempts_before').eq('id', recoveryRequest.recovery_event_id).single()
+  const { data: afterRecoveryRequest } = await admin.from('profile_auth_sync_queue')
+    .select('state,attempts,total_attempts,desired_active').eq('user_id', failureTarget.id).single()
+  if (recoveryAudit?.actor_id !== actor.id || recoveryAudit.target_user_id !== failureTarget.id
+    || recoveryAudit.attempts_before !== 5 || afterRecoveryRequest?.state !== 'pending'
+    || recoveryAudit.desired_active !== false || afterRecoveryRequest.attempts !== 0
+    || afterRecoveryRequest.total_attempts !== recoveredQueue?.total_attempts || afterRecoveryRequest.desired_active !== false) {
+    throw new Error('A recuperação não preservou auditoria/tentativas ou definiu estado incorreto.')
+  }
+  const adminRecovered = await processProfileAuthQueue(admin, failureTarget.id, failureRequest.data.audit_event_id)
+  if (adminRecovered.operationStatus !== 'succeeded') {
+    throw new Error(`Reprocessamento administrativo real não sincronizou Auth: ${JSON.stringify(adminRecovered)}`)
+  }
+  await assertConsistent(false, 'recuperação administrativa final')
+
+  const compensationUser = await createAuthUser('compensation')
+  await admin.auth.admin.deleteUser(compensationUser.id)
+  const compensation = await compensateInvitedUser(admin, actor.id, compensationUser.id, 'erro de perfil do cenário de falha')
+  if (compensation.compensated || !compensation.deleteError || !compensation.auditEventId) {
+    throw new Error(`Falha da compensação não foi auditada: ${JSON.stringify(compensation)}`)
+  }
+})
+
+
+
+========================================================================================
+ARQUIVO: supabase/tests/access_control.test.sql
+========================================================================================
+begin;
+select plan(34);
+insert into auth.users (id,aud,role,email,encrypted_password,email_confirmed_at,created_at,updated_at)
+values
+ ('00000000-0000-0000-0000-000000000011','authenticated','authenticated','a@test.invalid','',now(),now(),now()),
+ ('00000000-0000-0000-0000-000000000012','authenticated','authenticated','c@test.invalid','',now(),now(),now()),
+ ('00000000-0000-0000-0000-000000000013','authenticated','authenticated','t@test.invalid','',now(),now(),now()),
+ ('00000000-0000-0000-0000-000000000014','authenticated','authenticated','q@test.invalid','',now(),now(),now()),
+ ('00000000-0000-0000-0000-000000000015','authenticated','authenticated','x@test.invalid','',now(),now(),now()),
+ ('00000000-0000-0000-0000-000000000016','authenticated','authenticated','target@test.invalid','',now(),now(),now());
+insert into public.communities (id,name,active) values
+ ('11000000-0000-0000-0000-000000000001','Ativa A',true),
+ ('11000000-0000-0000-0000-000000000002','Ativa B',true),
+ ('11000000-0000-0000-0000-000000000003','Inativa',true);
+insert into public.profiles (id,full_name,username,role,community_id,active) values
+ ('00000000-0000-0000-0000-000000000011','Admin','a11','admin_paroquial',null,true),
+ ('00000000-0000-0000-0000-000000000012','Coord','c12','coordenador','11000000-0000-0000-0000-000000000001',true),
+ ('00000000-0000-0000-0000-000000000013','Treas','t13','tesoureiro','11000000-0000-0000-0000-000000000001',true),
+ ('00000000-0000-0000-0000-000000000014','Read','q14','consulta','11000000-0000-0000-0000-000000000001',true),
+ ('00000000-0000-0000-0000-000000000015','Off','x15','coordenador','11000000-0000-0000-0000-000000000001',false),
+ ('00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',true);
+insert into public.dizimistas (id,community_id,full_name) values
+ ('21000000-0000-0000-0000-000000000001','11000000-0000-0000-0000-000000000001','A'),
+ ('21000000-0000-0000-0000-000000000002','11000000-0000-0000-0000-000000000002','B'),
+ ('21000000-0000-0000-0000-000000000003','11000000-0000-0000-0000-000000000003','C');
+insert into public.tithe_contributions (community_id,dizimista_id,contribution_date,amount,payment_method,created_by)
+values ('11000000-0000-0000-0000-000000000003','21000000-0000-0000-0000-000000000003',current_date,1,'cash','00000000-0000-0000-0000-000000000011');
+update public.communities set active=false where id='11000000-0000-0000-0000-000000000003';
+create temporary table captured_profile_operations (result jsonb not null);
+grant select, insert on captured_profile_operations to authenticated, service_role;
+
+set local role authenticated;
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000011","role":"authenticated"}',true);
+select is((select count(*)::integer from public.dizimistas),3,'admin vê todas as comunidades');
+insert into captured_profile_operations
+select public.manage_profile('update','00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',false);
+select is((select result->>'operation' from captured_profile_operations limit 1),'deactivation','RPC identifica desativação');
+select is((select active from public.profiles where id='00000000-0000-0000-0000-000000000016'),false,'perfil desativado no banco');
+select throws_ok($$select public.complete_profile_reactivation('00000000-0000-0000-0000-000000000016',(select (result->>'audit_event_id')::uuid from captured_profile_operations limit 1),gen_random_uuid(),1)$$,'42501',null,'cliente não pode concluir reativação diretamente');
+set local role service_role;
+select ok((select (result->>'audit_event_id')::uuid = (select id from public.profile_access_revocation_events where target_user_id='00000000-0000-0000-0000-000000000016' and actor_id='00000000-0000-0000-0000-000000000011') from captured_profile_operations limit 1),'RPC retorna o ID exato da auditoria');
+select ok(not has_table_privilege('authenticated','public.profile_access_revocation_events','UPDATE'),'usuários não podem alterar auditoria');
+select ok(not has_table_privilege('authenticated','public.profile_access_revocation_events','DELETE'),'usuários não podem excluir auditoria');
+set local role authenticated;
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000016","role":"authenticated"}',true);
+select is((select count(*)::integer from public.communities),0,'perfil recém-desativado perde acesso RLS imediatamente');
+select is((select count(*)::integer from public.dizimistas),0,'perfil recém-desativado não lê dizimistas');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000011","role":"authenticated"}',true);
+insert into captured_profile_operations
+select public.manage_profile('update','00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',false);
+insert into captured_profile_operations
+select public.manage_profile('update','00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',true);
+select is((select result->>'operation' from captured_profile_operations order by ctid desc limit 1),'reactivation','RPC identifica reativação');
+select is((select active from public.profiles where id='00000000-0000-0000-0000-000000000016'),false,'reativação aguarda confirmação interna do Auth');
+insert into captured_profile_operations
+select public.manage_profile('update','00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',false);
+select is((select result->>'operation' from captured_profile_operations order by ctid desc limit 1),'deactivation','desativação prevalece sobre reativação pendente');
+select is((select desired_active from public.profile_auth_sync_queue where user_id='00000000-0000-0000-0000-000000000016'),false,'outbox guarda o último estado desejado');
+set local role service_role;
+select is((select count(distinct (result->>'audit_event_id')::uuid)::integer from captured_profile_operations),4,'repetição cria eventos distintos');
+select is((select count(*)::integer from public.profile_access_revocation_events where target_user_id='00000000-0000-0000-0000-000000000016' and operation='deactivation'),3,'desativações repetidas preservadas');
+select is((select count(*)::integer from public.profile_access_revocation_events where target_user_id='00000000-0000-0000-0000-000000000016' and operation='reactivation'),1,'reativação auditada separadamente');
+create temporary table captured_expired_lease (result jsonb not null);
+grant select, insert on captured_expired_lease to service_role;
+insert into captured_expired_lease select public.claim_profile_auth_sync_job('00000000-0000-0000-0000-000000000016');
+update public.profile_auth_sync_queue set lease_until=clock_timestamp()-interval '1 second'
+ where user_id='00000000-0000-0000-0000-000000000016';
+select throws_ok($$select public.complete_profile_reactivation(
+ '00000000-0000-0000-0000-000000000016',
+ ((select result->>'event_id' from captured_expired_lease limit 1))::uuid,
+ ((select result->>'lease_token' from captured_expired_lease limit 1))::uuid,
+ ((select (result->>'desired_version')::bigint from captured_expired_lease limit 1)))$$,
+ '42501',null,'lease expirado não conclui reativação');
+select is((public.finish_profile_auth_sync_job(
+ '00000000-0000-0000-0000-000000000016',
+ ((select result->>'event_id' from captured_expired_lease limit 1))::uuid,
+ ((select result->>'lease_token' from captured_expired_lease limit 1))::uuid,
+ ((select (result->>'desired_version')::bigint from captured_expired_lease limit 1)),
+ true,null,null,((select (result->>'attempt_no')::integer from captured_expired_lease limit 1)),'unban')->>'status'),
+ 'lease_lost','finalização recusa lease expirado');
+update public.profile_auth_sync_queue set state='failed',attempts=5,lease_token=null,lease_until=null
+ where user_id='00000000-0000-0000-0000-000000000016';
+set local role authenticated;
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000012","role":"authenticated"}',true);
+select throws_ok($$select public.admin_reprocess_profile_auth_sync('00000000-0000-0000-0000-000000000016')$$,
+ '42501',null,'coordenador não reprocessa trabalho failed');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000011","role":"authenticated"}',true);
+select is((public.admin_reprocess_profile_auth_sync('00000000-0000-0000-0000-000000000016')->>'status'),
+ 'queued','admin paroquial pode reprocessar trabalho failed');
+set local role service_role;
+select is((select count(*)::integer from public.profile_auth_sync_recovery_events
+ where target_user_id='00000000-0000-0000-0000-000000000016' and attempts_before=5),1,'recuperação administrativa auditada');
+select is((select total_attempts::integer from public.profile_auth_sync_queue
+ where user_id='00000000-0000-0000-0000-000000000016'),1,'reprocessamento preserva contador/histórico de tentativas');
+set local role authenticated;
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000016","role":"authenticated"}',true);
+select is((select count(*)::integer from public.communities),0,'perfil permanece bloqueado até a confirmação interna');
+select is((select count(*)::integer from public.dizimistas),0,'RLS não libera dados antes do Auth');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000012","role":"authenticated"}',true);
+select is((select count(*)::integer from public.dizimistas),1,'coordenador vê só sua comunidade');
+select throws_ok($$select public.manage_profile('create','00000000-0000-0000-0000-000000000099','N','n99','admin_paroquial',null,true)$$,'42501',null,'coordenador não cria admin');
+select throws_ok($$select public.manage_profile('create','00000000-0000-0000-0000-000000000099','N','n99','tesoureiro','11000000-0000-0000-0000-000000000002',true)$$,'42501',null,'coordenador não gerencia outra comunidade');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000013","role":"authenticated"}',true);
+select throws_ok($$select public.manage_profile('update','00000000-0000-0000-0000-000000000012','N','n12','tesoureiro','11000000-0000-0000-0000-000000000001',true)$$,'42501',null,'tesoureiro não gerencia usuários');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000014","role":"authenticated"}',true);
+select is((select count(*)::integer from public.dizimistas),0,'consulta sem dados individuais');
+select throws_ok($$select public.manage_profile('update','00000000-0000-0000-0000-000000000012','N','n12','tesoureiro','11000000-0000-0000-0000-000000000001',true)$$,'42501',null,'consulta sem gestão de usuários');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000015","role":"authenticated"}',true);
+select is((select count(*)::integer from public.communities),0,'perfil inativo sem acesso');
+select throws_ok($$select public.manage_profile('update','00000000-0000-0000-0000-000000000016','Target','target16','tesoureiro','11000000-0000-0000-0000-000000000001',false)$$,'42501',null,'perfil inativo não executa gestão administrativa');
+select set_config('request.jwt.claims','{"sub":"00000000-0000-0000-0000-000000000011","role":"authenticated"}',true);
+select throws_ok($$insert into public.tithe_contributions (community_id,dizimista_id,contribution_date,amount,payment_method,created_by)
+ values ('11000000-0000-0000-0000-000000000003','21000000-0000-0000-0000-000000000003',current_date,1,'cash','00000000-0000-0000-0000-000000000011')$$,'P0001',null,'comunidade inativa não aceita movimento');
+select is((select count(*)::integer from public.tithe_contributions where community_id='11000000-0000-0000-0000-000000000003'),1,'comunidade inativa preserva leitura histórica');
+select * from finish();
+rollback;
+
+
+
+
